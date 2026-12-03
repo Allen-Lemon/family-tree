@@ -60,6 +60,7 @@ public class ProfileService {
                              String spouseStatus, String education, String biography, Authentication auth) {
         long id = access.current(auth).getId();
         row(id, true);
+        access.clearCachedAccount();
         access.current(auth); // Revalidate after waiting for an administration/account row lock.
         if (displayName == null || displayName.length() > 160) throw new BadRequestException("displayName 不能为空值且最长 160 字符（允许空字符串）");
         if (gender == null) throw new BadRequestException("gender 不能为空");
@@ -96,6 +97,7 @@ public class ProfileService {
     public ProfileDto uploadPortrait(MultipartFile file, Authentication auth) {
         long id = access.current(auth).getId();
         var previous = row(id, true);
+        access.clearCachedAccount();
         access.current(auth);
         var stored = portraits.store(id, file);
         // Keep the old file until COMMIT; remove a new file on rollback, including commit failures.
@@ -119,6 +121,7 @@ public class ProfileService {
         long id = access.current(auth).getId();
         // Hold the same row lock until bytes are read, so replacement cannot delete an in-flight read.
         var current = row(id, true);
+        access.clearCachedAccount();
         access.current(auth);
         return portraits.read(id, current.portraitName());
     }

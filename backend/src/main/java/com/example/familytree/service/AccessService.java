@@ -1,11 +1,15 @@
 package com.example.familytree.service;
 
+import com.example.familytree.config.AccountPrincipal;
+import com.example.familytree.config.CurrentAccount;
 import com.example.familytree.domain.DomainModels.*;
 import com.example.familytree.repo.Repositories.*;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Service;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 @Service
 public class AccessService {
@@ -13,10 +17,34 @@ public class AccessService {
  public AccessService(UserRepo users,TreeRepo trees,JdbcClient jdbc){this.users=users;this.trees=trees;this.jdbc=jdbc;}
  public User current(Authentication a){
   if(a==null)throw new org.springframework.security.authentication.AuthenticationCredentialsNotFoundException("请先登录");
+  // DatabaseSessionFilter revalidated this account for the request; reuse that snapshot
+  // instead of repeating the same SELECT for every authorization check.
+  var cached=cachedAccount(a);
+  return cached!=null?validate(cached,a):reload(a);
+ }
+ /** Drop the request snapshot after a lock; the next current() reads fresh state. */
+ public void clearCachedAccount(){
+  var attributes=RequestContextHolder.getRequestAttributes();
+  if(attributes instanceof ServletRequestAttributes requestAttributes)requestAttributes.getRequest().removeAttribute(CurrentAccount.ATTRIBUTE);
+ }
+ private User cachedAccount(Authentication a){
+  var attributes=RequestContextHolder.getRequestAttributes();
+  if(!(attributes instanceof ServletRequestAttributes requestAttributes))return null;
+  var cached=requestAttributes.getRequest().getAttribute(CurrentAccount.ATTRIBUTE);
+  return cached instanceof User user && user.getUsername().equals(a.getName())?user:null;
+ }
+ private User reload(Authentication a){
   // Never authorize from session authorities or a potentially stale JPA first-level cache.
   var u=jdbc.sql("select id,username,role,enabled,deleted,member_id from users where username=:name").param("name",a.getName()).query((rs,n)->{var row=new User(rs.getString("username"),null,Role.valueOf(rs.getString("role")));row.setId(rs.getLong("id"));row.setEnabled(rs.getBoolean("enabled"));row.setDeleted(rs.getBoolean("deleted"));row.setMemberId(rs.getObject("member_id",Long.class));return row;}).optional().orElseThrow(()->new org.springframework.security.authentication.BadCredentialsException("账号不可用"));
-  if(a.getPrincipal() instanceof com.example.familytree.config.AccountPrincipal p && p.getUserId()!=u.getId())throw new org.springframework.security.authentication.BadCredentialsException("账号不可用");
-  if(u.isDeleted()||!u.isEnabled())throw new org.springframework.security.authentication.DisabledException("账号不可用");return u;
+  var validated=validate(u,a);
+  var attributes=RequestContextHolder.getRequestAttributes();
+  if(attributes instanceof ServletRequestAttributes requestAttributes)requestAttributes.getRequest().setAttribute(CurrentAccount.ATTRIBUTE,validated);
+  return validated;
+ }
+ private User validate(User u,Authentication a){
+  if(a.getPrincipal() instanceof AccountPrincipal p && p.getUserId()!=u.getId())throw new org.springframework.security.authentication.BadCredentialsException("账号不可用");
+  if(u.isDeleted()||!u.isEnabled())throw new org.springframework.security.authentication.DisabledException("账号不可用");
+  return u;
  }
  public User requireAdmin(Authentication a){var u=current(a);if(u.getRole()!=Role.ADMIN)throw new AccessDeniedException("仅管理员可操作");return u;}
  public FamilyTree requireRead(Long treeId,Authentication a){var u=current(a);var t=trees.findById(treeId).orElseThrow(()->new NotFoundException("家谱不存在"));if(u.getRole()==Role.ADMIN||canRead(treeId,u.getId()))return t;throw new AccessDeniedException("无此家谱访问权限");}

@@ -21,9 +21,38 @@ public class UserAdministrationService {
  private final ProfilePortraitStorage portraits; private final AppProperties properties;
  public UserAdministrationService(UserRepo users,TreeRepo trees,AccessService access,PasswordEncoder encoder,JdbcClient jdbc,ProfilePortraitStorage portraits,AppProperties properties){this.users=users;this.trees=trees;this.access=access;this.encoder=encoder;this.jdbc=jdbc;this.portraits=portraits;this.properties=properties;}
  public record UserDto(Long id,String username,Role role,boolean enabled,Instant createdAt,List<Long> assignedTreeIds,Long memberId,Long memberTreeId,String memberName){}
- @Transactional(readOnly=true) public List<UserDto> list(Authentication auth){access.requireAdmin(auth);return users.findByDeletedFalseOrderByIdAsc().stream().map(this::dto).toList();}
+ private record MemberInfo(Long treeId,String name){}
+ @Transactional(readOnly=true) public List<UserDto> list(Authentication auth){
+  access.requireAdmin(auth);
+  var all=users.findByDeletedFalseOrderByIdAsc();
+  if(all.isEmpty())return List.of();
+  var ids=all.stream().map(User::getId).toList();
+  var treeIds=new HashMap<Long,TreeSet<Long>>();
+  jdbc.sql("select owner_id as user_id,id as tree_id from family_trees where owner_id in (:ids)").param("ids",ids)
+   .query((rs,n)->Map.entry(rs.getLong("user_id"),rs.getLong("tree_id"))).list()
+   .forEach(e->treeIds.computeIfAbsent(e.getKey(),k->new TreeSet<>()).add(e.getValue()));
+  jdbc.sql("select user_id,tree_id from tree_access where user_id in (:ids)").param("ids",ids)
+   .query((rs,n)->Map.entry(rs.getLong("user_id"),rs.getLong("tree_id"))).list()
+   .forEach(e->treeIds.computeIfAbsent(e.getKey(),k->new TreeSet<>()).add(e.getValue()));
+  var members=new HashMap<Long,MemberInfo>();
+  jdbc.sql("select u.id as user_id,m.tree_id,m.name from users u join members m on m.id=u.member_id and m.deleted=false where u.id in (:ids)").param("ids",ids)
+   .query((rs,n)->Map.entry(rs.getLong("user_id"),new MemberInfo(rs.getLong("tree_id"),rs.getString("name")))).list()
+   .forEach(e->members.put(e.getKey(),e.getValue()));
+  var missingCreated=all.stream().filter(u->u.getCreatedAt()==null).map(User::getId).toList();
+  var createdAt=new HashMap<Long,Instant>();
+  if(!missingCreated.isEmpty())jdbc.sql("select id,created_at from users where id in (:ids)").param("ids",missingCreated)
+   .query((rs,n)->Map.entry(rs.getLong("id"),rs.getTimestamp("created_at").toInstant())).list()
+   .forEach(e->createdAt.put(e.getKey(),e.getValue()));
+  return all.stream().map(u->{
+   var info=u.getMemberId()==null?null:members.get(u.getId());
+   return new UserDto(u.getId(),u.getUsername(),u.getRole(),u.isEnabled(),
+    u.getCreatedAt()==null?createdAt.get(u.getId()):u.getCreatedAt(),
+    List.copyOf(treeIds.getOrDefault(u.getId(),new TreeSet<>())),
+    u.getMemberId(),info==null?null:info.treeId(),info==null?null:info.name());
+  }).toList();
+ }
  @Transactional public UserDto create(String username,String password,Role role,List<Long> treeIds,Authentication auth){
-  users.findAllByOrderByIdAsc();access.requireAdmin(auth);
+  users.findAllByOrderByIdAsc();access.clearCachedAccount();access.requireAdmin(auth);
   if(users.findByUsername(username).isPresent())throw new ConflictException("用户名已存在");
   var selected=validateTreeIds(treeIds==null?List.of():treeIds);
   var actualRole=role==null?Role.MEMBER:role;
@@ -33,12 +62,12 @@ public class UserAdministrationService {
   return dto(user);
  }
  @Transactional public UserDto enabled(Long id,boolean value,Authentication auth){
-  var locked=users.findAllByOrderByIdAsc();var actor=access.requireAdmin(auth);var user=target(id,locked);
+  var locked=users.findAllByOrderByIdAsc();access.clearCachedAccount();var actor=access.requireAdmin(auth);var user=target(id,locked);
   if(!value)guardRemoval(user,actor,locked);
   user.setEnabled(value);users.saveAndFlush(user);return dto(user);
  }
  @Transactional public UserDto role(Long id,Role role,Authentication auth){
-  var locked=users.findAllByOrderByIdAsc();var actor=access.requireAdmin(auth);var user=target(id,locked);
+  var locked=users.findAllByOrderByIdAsc();access.clearCachedAccount();var actor=access.requireAdmin(auth);var user=target(id,locked);
   if(role==null)throw new BadRequestException("role 不能为空");
   if(user.getId().equals(actor.getId()))throw new ConflictException("不能修改自己的角色");
   if(user.getRole()==Role.ADMIN&&role!=Role.ADMIN&&user.isEnabled()&&locked.stream().filter(u->u.getRole()==Role.ADMIN&&u.isEnabled()&&!u.isDeleted()).count()<=1)throw new ConflictException("不能降级最后一个可用管理员");
@@ -46,7 +75,7 @@ public class UserAdministrationService {
   user.setRole(role);clearInaccessibleBinding(user);users.saveAndFlush(user);return dto(user);
  }
  @Transactional public void delete(Long id,Authentication auth){
-  var locked=users.findAllByOrderByIdAsc();var actor=access.requireAdmin(auth);
+  var locked=users.findAllByOrderByIdAsc();access.clearCachedAccount();var actor=access.requireAdmin(auth);
   // Also accept legacy soft-deleted rows and repeated requests after a purge failure.
   var user=locked.stream().filter(u->u.getId().equals(id)).findFirst().orElseThrow(()->new NotFoundException("用户不存在"));
   guardRemoval(user,actor,locked);
@@ -67,7 +96,7 @@ public class UserAdministrationService {
   });
  }
  @Transactional public UserDto assign(Long id,List<Long> treeIds,Authentication auth){
-  var locked=users.findAllByOrderByIdAsc();access.requireAdmin(auth);var user=target(id,locked);
+  var locked=users.findAllByOrderByIdAsc();access.clearCachedAccount();access.requireAdmin(auth);var user=target(id,locked);
   if(user.getRole()==Role.ADMIN)throw new ConflictException("管理员可访问全部家谱，无需分配家谱");
   var selected=validateTreeIds(treeIds);
   var owned=trees.findByOwnerId(id).stream().map(FamilyTree::getId).toList();
@@ -80,7 +109,7 @@ public class UserAdministrationService {
   return dto(user);
  }
  @Transactional public UserDto bindMember(Long id,Long memberId,Authentication auth){
-  var locked=users.findAllByOrderByIdAsc();access.requireAdmin(auth);var user=target(id,locked);
+  var locked=users.findAllByOrderByIdAsc();access.clearCachedAccount();access.requireAdmin(auth);var user=target(id,locked);
   if(memberId!=null){
    if(memberId<=0)throw new BadRequestException("memberId 必须是正整数或 null");
    var tree=jdbc.sql("select tree_id from members where id=:id and deleted=false for update").param("id",memberId).query(Long.class).optional().orElseThrow(()->new NotFoundException("成员不存在或已删除"));
@@ -90,7 +119,7 @@ public class UserAdministrationService {
   user.setMemberId(memberId);users.saveAndFlush(user);return dto(user);
  }
  @Transactional public void revokeTreeAccess(Long tree,Long userId,Authentication auth){
-  var locked=users.findAllByOrderByIdAsc();access.requireEdit(tree,auth);
+  var locked=users.findAllByOrderByIdAsc();access.clearCachedAccount();access.requireEdit(tree,auth);
   jdbc.sql("delete from tree_access where tree_id=:tree and user_id=:user").param("tree",tree).param("user",userId).update();
   locked.stream().filter(u->u.getId().equals(userId)&&!u.isDeleted()).findFirst().ifPresent(user->{clearInaccessibleBinding(user);users.saveAndFlush(user);});
  }

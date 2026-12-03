@@ -1,8 +1,8 @@
 spring:
   datasource:
-    url: ${DB_URL:jdbc:mysql://localhost:3306/family_tree?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC&createDatabaseIfNotExist=true}
-    username: ${DB_USERNAME:family_tree}
-    password: ${DB_PASSWORD:change-me}
+    url: ${DB_URL:jdbc:mysql://42.193.151.196:3306/family_tree?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC&createDatabaseIfNotExist=true}
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:alenlove@2026}
   jpa:
     open-in-view: false
     hibernate:

@@ -4,17 +4,30 @@ import com.example.familytree.domain.DomainModels.*;
 import com.example.familytree.repo.Repositories.*;
 import com.example.familytree.service.AccessService.*;
 import jakarta.transaction.Transactional;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Service;
 import java.util.*;
 
 @Service
 public class FamilyService {
- private final AccessService access; private final TreeRepo trees; private final MemberRepo members; private final RelationRepo relations;
- public FamilyService(AccessService a,TreeRepo t,MemberRepo m,RelationRepo r){access=a;trees=t;members=m;relations=r;}
+ private final AccessService access; private final TreeRepo trees; private final MemberRepo members; private final RelationRepo relations; private final JdbcClient jdbc;
+ public FamilyService(AccessService a,TreeRepo t,MemberRepo m,RelationRepo r,JdbcClient j){access=a;trees=t;members=m;relations=r;jdbc=j;}
  public FamilyTree createTree(String name,String description,Authentication auth){var u=access.requireAdmin(auth);return trees.save(new FamilyTree(name,description,u.getId()));}
  @Transactional public FamilyTree updateTree(Long tree,String name,String description,Authentication auth){var t=access.requireEdit(tree,auth);t.setName(name);t.setDescription(description);return trees.save(t);}
- public List<FamilyTree> trees(Authentication auth){var u=access.current(auth);var result=u.getRole()==Role.ADMIN?trees.findAll():trees.accessible(u.getId());result.forEach(t->t.setAccessRole(access.treeRole(t,u)));return result;}
+ public List<FamilyTree> trees(Authentication auth){
+  var u=access.current(auth);var result=u.getRole()==Role.ADMIN?trees.findAll():trees.accessible(u.getId());
+  if(u.getRole()==Role.ADMIN)result.forEach(t->t.setAccessRole(AccessRole.OWNER));
+  else{
+   // One query for every grant instead of one query per accessible tree.
+   var roles=new HashMap<Long,AccessRole>();
+   jdbc.sql("select tree_id,access_role from tree_access where user_id=:user").param("user",u.getId())
+    .query((rs,n)->Map.entry(rs.getLong("tree_id"),AccessRole.valueOf(rs.getString("access_role")))).list()
+    .forEach(entry->roles.put(entry.getKey(),entry.getValue()));
+   result.forEach(t->t.setAccessRole(t.getOwnerId().equals(u.getId())?AccessRole.OWNER:roles.get(t.getId())));
+  }
+  return result;
+ }
  public List<Member> members(Long tree,Authentication a){access.requireRead(tree,a);return members.findByTreeIdAndDeletedFalse(tree);}
  public List<Relationship> relationships(Long tree,Authentication a){access.requireRead(tree,a);return relations.findByTreeId(tree);}
  @Transactional public void removeRelation(Long tree,Long id,Authentication a){access.requireEdit(tree,a);var relation=relations.findByIdAndTreeId(id,tree).orElseThrow(()->new NotFoundException("关系不存在或已解除"));relations.delete(relation);}
@@ -77,7 +90,16 @@ public class FamilyService {
  public Map<Integer,List<Member>> descendantsByGeneration(Long tree,Long id,Authentication a){access.requireRead(tree,a);requireMember(tree,id);var out=new LinkedHashMap<Integer,List<Member>>();var seen=new HashSet<Long>();var frontier=List.of(id);int generation=0;while(!frontier.isEmpty()){var next=new ArrayList<Long>();for(Long x:frontier)for(var r:relations.findByTreeIdAndFromMemberId(tree,x))if(r.getRelationType()==RelationType.PARENT&&seen.add(r.getToMemberId()))next.add(r.getToMemberId());if(!next.isEmpty())out.put(++generation,next.stream().map(x->requireMember(tree,x)).toList());frontier=next;}return out;}
  public List<PathNode> path(Long tree,Long from,Long to,Authentication a){access.requireRead(tree,a);requireMember(tree,from);requireMember(tree,to);record Step(Long id,List<PathNode> p){}var q=new ArrayDeque<Step>();q.add(new Step(from,new ArrayList<>()));var seen=new HashSet<Long>();seen.add(from);while(!q.isEmpty()){var s=q.remove();if(s.id.equals(to))return s.p;for(var e:neighbors(tree,s.id)){if(seen.add(e.memberId)){var p=new ArrayList<>(s.p);p.add(e);q.add(new Step(e.memberId,p));}}}return List.of();}
  public record PathNode(Long memberId,String relation){}
- public Map<String,Object> statistics(Long tree,Authentication a){access.requireRead(tree,a);var all=members.findByTreeIdAndDeletedFalse(tree);var byGender=new TreeMap<String,Long>();for(var m:all)byGender.merge(m.getGender().name(),1L,Long::sum);return Map.of("members",all.size(),"relationships",relations.findAll().stream().filter(r->r.getTreeId().equals(tree)).count(),"byGender",byGender);}
+ public Map<String,Object> statistics(Long tree,Authentication a){
+  access.requireRead(tree,a);
+  // Aggregate in MySQL/H2; never load every relationship in every tree just to count one tree.
+  var byGender=new TreeMap<String,Long>();
+  jdbc.sql("select gender,count(*) as total from members where tree_id=:tree and deleted=false group by gender").param("tree",tree)
+   .query((rs,n)->Map.entry(rs.getString("gender"),rs.getLong("total"))).list().forEach(e->byGender.put(e.getKey(),e.getValue()));
+  long members=byGender.values().stream().mapToLong(Long::longValue).sum();
+  long relationships=jdbc.sql("select count(*) from relationships where tree_id=:tree").param("tree",tree).query(Long.class).single();
+  return Map.of("members",members,"relationships",relationships,"byGender",byGender);
+ }
  private List<PathNode> neighbors(Long tree,Long id){var out=new ArrayList<PathNode>();for(var r:relations.touching(tree,id)){if(r.getRelationType()==RelationType.PARENT){if(r.getFromMemberId().equals(id))out.add(new PathNode(r.getToMemberId(),"CHILD"));else out.add(new PathNode(r.getFromMemberId(),"PARENT"));}else out.add(new PathNode(r.getFromMemberId().equals(id)?r.getToMemberId():r.getFromMemberId(),r.getRelationType().name()));}return out;}
  private List<Member> walk(Long tree,Long id,boolean up){requireMember(tree,id);var out=new ArrayList<Member>();var seen=new HashSet<Long>();var q=new ArrayDeque<Long>();q.add(id);while(!q.isEmpty()){Long x=q.remove();var rs=up?relations.findByTreeIdAndToMemberId(tree,x):relations.findByTreeIdAndFromMemberId(tree,x);for(var r:rs)if(r.getRelationType()==RelationType.PARENT){Long n=up?r.getFromMemberId():r.getToMemberId();if(seen.add(n)){out.add(requireMember(tree,n));q.add(n);}}}return out;}
  private List<Member> descendants(Long tree,Long id){return walk(tree,id,false);}

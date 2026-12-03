@@ -40,12 +40,14 @@ router.beforeEach(async (to) => {
   document.title = `${String(to.meta.title || '家谱管理')} · 冯氏`
   if (to.meta.public) return true
   const auth = useAuthStore()
-  try { await auth.fetchMe() } catch { /* Account status and self binding must be current on navigation. */ }
+  // The backend revalidates the account on every request; only fetch it on first entry,
+  // instead of adding a serial round trip to every navigation.
+  if (!auth.checked) { try { await auth.fetchMe() } catch { /* 401 handling is in the axios interceptor. */ } }
   if (!auth.isAuthenticated) return { path: '/login', query: { redirect: to.fullPath } }
   if (to.name === 'profile') return true
   const app = useAppStore()
-  // Refresh authorization on navigation; never trust a previous account's localStorage tree ID.
-  try { await app.loadTrees(true) } catch { return false }
+  // Reuse the tree list loaded at login; force a reload only after tree/access mutations.
+  try { await app.loadTrees() } catch { return false }
   const requestedTree = to.name === 'tree-detail' ? to.params.id : to.query.treeId
   if (requestedTree) {
     const tree = app.trees.find(item => String(item.id) === String(requestedTree))
