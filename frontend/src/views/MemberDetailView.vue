@@ -18,11 +18,14 @@ const editable=computed(()=>!loading.value&&auth.canEditMember(app.activeTreeId,
 async function load(){
  loading.value=true
  try{
-  await auth.fetchMe()
   const tree=requireTreeId(app.activeTreeId),id=String(route.params.id)
-  Object.assign(member,await memberApi.get(tree,id))
-  const [values,definitions]=await Promise.all([customFieldApi.values(tree,id),customFieldApi.definitions(tree)])
-  fields.value=values.map(value=>({...value,definitionId:definitions.find(d=>d.key===value.field_key)?.id}))
+  // Member data, extension values and the self-binding refresh are independent; run them together.
+  // The values endpoint already returns definition_id, so a separate definitions request is unnecessary.
+  const me=auth.fetchMe().catch(()=>{})
+  const [data,values]=await Promise.all([memberApi.get(tree,id),customFieldApi.values(tree,id)])
+  Object.assign(member,data)
+  fields.value=values.map(value=>({...value,definitionId:value.definition_id}))
+  await me
  }finally{loading.value=false}
 }
 async function save(){

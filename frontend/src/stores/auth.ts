@@ -11,6 +11,8 @@ const adminPermissions:Permission[]=[...editorPermissions,'tree:edit','user:mana
 export const useAuthStore = defineStore('auth', () => {
   const app = useAppStore()
   const user = ref<User|null>(null), checked=ref(false), loading=ref(false)
+  // login() and the first navigation both establish the account; suppress an immediate duplicate /me.
+  let checkedAt = 0
   const isAuthenticated=computed(()=>!!user.value)
   const permissions=computed(()=>{
     if (!user.value) return []
@@ -26,12 +28,14 @@ export const useAuthStore = defineStore('auth', () => {
   function canEditMember(treeId: number | string, memberId: number | string) {
     return !!user.value && (canManagePersonnel(treeId) || (Number(user.value.memberTreeId) === Number(treeId) && Number(user.value.memberId) === Number(memberId) && !!app.trees.find(tree => tree.id === Number(treeId))))
   }
-  async function fetchMe(){
+  async function fetchMe(force = false){
+    if (!force && checked.value && Date.now() - checkedAt < 5_000) return
     try {
       const current = await authApi.me()
       if (user.value && user.value.id !== current.id) app.resetAccount()
       user.value=current
-    } catch(error) { user.value=null; app.resetAccount(); clearCsrf(); throw error }
+      checkedAt=Date.now()
+    } catch(error) { user.value=null; app.resetAccount(); clearCsrf(); checkedAt=0; throw error }
     finally { checked.value=true }
   }
   async function login(payload:{username:string;password:string}){
@@ -39,11 +43,11 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const current=await authApi.login(payload)
       app.resetAccount(); clearCsrf()
-      user.value=current; checked.value=true
+      user.value=current; checked.value=true; checkedAt=Date.now()
       await app.loadTrees()
     } catch(error) { user.value=null; app.resetAccount(); clearCsrf(); throw error }
     finally { loading.value=false }
   }
-  async function logout(){try{await authApi.logout()}finally{user.value=null;checked.value=false;app.resetAccount();clearCsrf()}}
+  async function logout(){try{await authApi.logout()}finally{user.value=null;checked.value=false;checkedAt=0;app.resetAccount();clearCsrf()}}
   return {user,checked,loading,isAuthenticated,isAdmin,permissions,hasPermission,canManagePersonnel,canEditMember,fetchMe,login,logout}
 })
