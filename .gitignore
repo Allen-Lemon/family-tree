@@ -45,3 +45,8 @@ desktop.ini
 coverage/
 playwright-report/
 test-results/
+
+# Generated / junk files
+bash.exe.stackdump
+frontend/src/auto-imports.d.ts
+frontend/src/components.d.ts

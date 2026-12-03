@@ -1,14 +1,15 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
-import ElementPlus from 'element-plus'
-import zhCn from 'element-plus/es/locale/lang/zh-cn'
-import 'element-plus/dist/index.css'
+import { ElLoading } from 'element-plus'
+import 'element-plus/es/components/loading/style/css'
 import './assets/main.css'
 import App from './App.vue'
 import router from './router'
 import { installPermissionDirective } from './utils/permission'
 
 const app = createApp(App)
-app.use(createPinia()).use(router).use(ElementPlus, { locale: zhCn })
+// Element Plus components are resolved on demand by unplugin-vue-components;
+// only the loading directive is registered globally here (used across views as v-loading).
+app.use(createPinia()).use(router).use(ElLoading)
 installPermissionDirective(app)
 app.mount('#app')
